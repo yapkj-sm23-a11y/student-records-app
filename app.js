@@ -51,6 +51,30 @@ function createApp(db, info) {
     }
   });
 
+  // ---------- Summary cache ----------
+  // Stats cards + state dropdown change rarely, so each instance caches them for 10 s.
+  // This cuts DB queries per page view from 5 to 2 under load. Writes clear the cache.
+  const CACHE_MS = Number(process.env.APP_CACHE_MS) || 10000;
+  let summary = { at: 0, data: null, pending: null };
+  function getSummary() {
+    if (summary.data && Date.now() - summary.at < CACHE_MS) return Promise.resolve(summary.data);
+    if (!summary.pending) {
+      summary.pending = Promise.all([db.stats(), db.states()])
+        .then(([stats, states]) => {
+          summary = { at: Date.now(), data: { stats, states }, pending: null };
+          return summary.data;
+        })
+        .catch((e) => {
+          summary.pending = null;
+          throw e;
+        });
+    }
+    return summary.pending;
+  }
+  const clearSummary = () => {
+    summary = { at: 0, data: null, pending: null };
+  };
+
   // ---------- Read: list / search / filter / sort / paginate ----------
   const listHandler = wrap(async (req, res) => {
     const filters = readFilters(req.query);
@@ -60,7 +84,7 @@ function createApp(db, info) {
       filters.page = pages;
       ({ rows, total } = await db.list(filters));
     }
-    const [stats, states] = await Promise.all([db.stats(), db.states()]);
+    const { stats, states } = await getSummary();
     res.send(views.listPage({ rows, total, stats, states, filters, msg: req.query.msg, name: req.query.name, info }));
   });
   app.get('/', listHandler);
@@ -95,6 +119,7 @@ function createApp(db, info) {
         return res.status(422).send(views.formPage({ mode: 'add', student: data, errors, info }));
       }
       await db.create(data);
+      clearSummary();
       res.redirect(303, `/?msg=added&name=${encodeURIComponent(data.name)}`);
     })
   );
@@ -120,6 +145,7 @@ function createApp(db, info) {
         return res.status(422).send(views.formPage({ mode: 'edit', student: { ...data, id }, errors, info }));
       }
       await db.update(id, data);
+      clearSummary();
       res.redirect(303, `/?msg=updated&name=${encodeURIComponent(data.name)}`);
     })
   );
@@ -132,6 +158,7 @@ function createApp(db, info) {
       const student = id && (await db.get(id));
       if (!student) return res.redirect(303, '/?msg=notfound');
       await db.remove(id);
+      clearSummary();
       // Return to the same page/search the user was on.
       const back = new URLSearchParams(typeof req.body.back === 'string' ? req.body.back : '');
       const keep = new URLSearchParams();
